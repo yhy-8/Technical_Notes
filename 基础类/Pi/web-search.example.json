@@ -1,0 +1,8 @@
+{
+  "tools": {
+    "webSearch": { "enabled": false },
+    "sourceCheck": { "enabled": true },
+    "fetchContent": { "enabled": true },
+    "getSearchContent": { "enabled": true }
+  }
+}
