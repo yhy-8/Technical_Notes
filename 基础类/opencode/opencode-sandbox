@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -gt 0 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
+  cat <<'EOF'
+用法: opencode-sandbox [opencode参数... | 命令 [参数...]]
+
+  不带参数        ：在当前目录启动沙盒并运行 opencode --standalone
+  以 - 开头参数   ：透传给 opencode --standalone，例如
+                    opencode-sandbox -c
+                    opencode-sandbox --auto
+  带命令          ：在当前目录的沙盒里运行该命令，例如
+                    opencode-sandbox bash
+                    opencode-sandbox opencode run "hello"
+                    opencode-sandbox -- <命令> [参数...]
+
+隔离规则：
+  - 仅当前工作目录、opencode 状态目录、沙盒私有 /tmp 与 /var/tmp 可写
+  - 宿主机 /tmp 与 /var/tmp 完全隔离（不可读不可写）
+  - 屏蔽宿主机 opencode 后台服务（service.json 与 pty daemon），强制 --standalone
+  - 其余文件系统全部只读
+EOF
+  exit 0
+fi
+
+WORKDIR="$(pwd -P)"
+
+if [[ "$WORKDIR" == "/" ]]; then
+  echo "opencode-sandbox: 请在项目目录下运行（不要在 / 下）" >&2
+  exit 1
+fi
+if [[ "$WORKDIR" == "$HOME" ]]; then
+  echo "opencode-sandbox: 警告：当前在 \$HOME 根目录运行，整个家目录将可写，建议进入具体项目目录。" >&2
+fi
+
+# opencode 需要可写的运行状态目录（会话、日志、缓存）
+OPENCODE_RW_DIRS=(
+  "$HOME/.local/share/opencode"
+  "$HOME/.local/state/opencode"
+  "$HOME/.cache/opencode"
+)
+for d in "${OPENCODE_RW_DIRS[@]}"; do
+  mkdir -p "$d"
+done
+mkdir -p "$HOME/.local/state/opencode/pty"
+
+ARGS=(
+  --ro-bind / /
+  --dev /dev
+  --tmpfs /dev/shm
+  --proc /proc
+  --unshare-pid
+  --new-session
+  --die-with-parent
+  # 私有隔离的临时目录（不共享宿主机 /tmp 与 /var/tmp）
+  --tmpfs /tmp
+  --tmpfs /var/tmp
+  # 仅当前工作目录可写（即使在 /tmp 子目录下也能挂载在 tmpfs 之上）
+  --bind "$WORKDIR" "$WORKDIR"
+  --chdir "$WORKDIR"
+)
+
+for d in "${OPENCODE_RW_DIRS[@]}"; do
+  ARGS+=(--bind "$d" "$d")
+done
+
+# 隔离宿主机 opencode 后台服务与 pty daemon，防止沙盒内客户端连回宿主机无沙盒服务逃逸
+ARGS+=(--tmpfs "$HOME/.local/state/opencode/pty")
+if [[ -e "$HOME/.local/state/opencode/service.json" ]]; then
+  ARGS+=(--ro-bind-data 3 "$HOME/.local/state/opencode/service.json")
+fi
+if [[ -e "$HOME/.config/opencode/service.json" ]]; then
+  ARGS+=(--ro-bind-data 4 "$HOME/.config/opencode/service.json")
+fi
+
+# 命令解析：
+# - 无参数：运行 opencode --standalone
+# - `-- <cmd>...`：强制按自定义命令运行
+# - `-...`：作为 opencode --standalone 的参数
+# - `opencode ...`：若未指定 --standalone/--server，自动补上 --standalone
+# - 其他：作为自定义命令在沙盒内执行
+if [[ $# -eq 0 ]]; then
+  set -- opencode --standalone
+elif [[ "$1" == "--" ]]; then
+  shift
+  if [[ $# -eq 0 ]]; then
+    set -- opencode --standalone
+  fi
+elif [[ "$1" == -* ]]; then
+  set -- opencode --standalone "$@"
+elif [[ "$1" == "opencode" ]]; then
+  has_mode=0
+  for arg in "${@:2}"; do
+    if [[ "$arg" == "--standalone" || "$arg" == "--server" || "$arg" == --server=* ]]; then
+      has_mode=1
+      break
+    fi
+  done
+  if [[ $has_mode -eq 0 ]]; then
+    set -- opencode --standalone "${@:2}"
+  fi
+fi
+
+exec bwrap "${ARGS[@]}" -- "$@" 3</dev/null 4</dev/null

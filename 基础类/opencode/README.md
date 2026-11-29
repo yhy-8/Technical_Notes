@@ -2,7 +2,7 @@
 
 OpenCode：https://github.com/anomalyco/opencode
 
-本目录是 `~/.config/opencode/` 里相关文件的副本。
+本目录是 `~/.config/opencode/` 与 `~/bin/opencode-sandbox` 相关文件的副本与说明。
 
 ## `deepseek-search/index.ts` → `~/.config/opencode/plugins/deepseek-search/index.ts`
 
@@ -20,3 +20,70 @@ OpenCode：https://github.com/anomalyco/opencode
 
 - `plugins` 里加 `"./plugins/deepseek-search"`。
 - 不用配 `websearch.provider`，插件在 `setup` 里已 `editor.default.set("deepseek")`。
+
+## `AGENTS.md` → `~/.config/opencode/AGENTS.md`
+
+OpenCode 全局指令文件，所有会话自动加载，无需在 `opencode.json` 中额外配置；与项目级 `AGENTS.md` 叠加，冲突时以项目级为准。
+
+- **内容约定**：工作原则（先证伪再采纳、不确定就问、最简实现、先定验证标准）、Python `aiagent` conda 环境、本机 `127.0.0.1:7890` 代理。
+- **Python 环境说明**：默认非交互 shell 的 `python` 指向 `base`（3.13）而非 `aiagent`（3.12），因此约定显式使用 `/home/a/miniconda3/envs/aiagent/bin/python`。
+- **与沙盒配合**：`opencode-sandbox` 下 `/home/a/miniconda3` 为只读，可正常跑 Python / pytest，给 `aiagent` 安装依赖需在沙盒外执行；高危文件写入已由内核只读沙盒硬隔离，无需额外在指令里做 bash 确认约束。
+
+## `opencode-sandbox` → `~/bin/opencode-sandbox`
+
+用 Bubblewrap（`bwrap`）把 OpenCode 限制在当前项目目录内可写，防止 Agent 误改工作区外文件与宿主机 `/tmp`。
+
+### 部署与用法
+
+- 安装 `bubblewrap`，将脚本放到 `~/bin/opencode-sandbox` 并 `chmod +x ~/bin/opencode-sandbox`（确保 `~/bin` 在 `PATH` 中）。
+- 常用命令（进入具体项目目录后运行）：
+  - `opencode-sandbox`：以 `opencode --standalone` 启动沙盒会话。
+  - `opencode-sandbox --auto` / `opencode-sandbox -c`：以 `-` 开头的参数自动透传给 `opencode --standalone`。
+  - `opencode-sandbox opencode run "..."`：显式调用 `opencode` 时，若未指定 `--standalone`/`--server` 会自动补上 `--standalone`。
+  - `opencode-sandbox bash` 或 `opencode-sandbox -- <命令> [参数...]`：在沙盒内执行任意命令。
+
+### 隔离原理（分层挂载）
+
+`bwrap` 按参数顺序逐层覆盖挂载，后挂载的规则覆盖先挂载的同一路径：
+
+1. `--ro-bind / /`：从根 `/` 开始全盘只读（含 `/etc`、`/usr`、`/var`、`/mnt`、`/home` 及其子挂载点）。
+2. `--dev /dev --tmpfs /dev/shm --proc /proc --unshare-pid --new-session --die-with-parent`：隔离 PID 命名空间、提供干净的 `/dev` 与 `/dev/shm`、随父进程退出自动清理。
+3. `--tmpfs /tmp --tmpfs /var/tmp`：给沙盒盖一层独立的内存空目录，不与 `--ro-bind / /` 冲突——宿主机 `/tmp` 与 `/var/tmp` 完全不可见且不可写，沙盒内临时文件退出即销毁。
+4. `--bind "$WORKDIR" "$WORKDIR" --chdir "$WORKDIR"`：仅放开当前工作目录可写（用 `pwd -P` 解析软链接；即使工作目录位于 `/tmp/某子目录` 下也能正确挂载到 `tmpfs` 之上）。
+5. 挂入 OpenCode 必需的 3 个可写状态/缓存目录：`~/.local/share/opencode`、`~/.local/state/opencode`、`~/.cache/opencode`。
+
+### 关键防逃逸与避坑细节
+
+- **必须屏蔽宿主机后台服务并强制 `--standalone`**（最容易导致沙盒彻底失效的坑）：
+  - OpenCode 默认会通过 `~/.local/state/opencode/service.json` 连接宿主机后台无沙盒运行的 `opencode serve --service`（及 `/tmp/opencode-pty-<uid>/*.sock` 的 `opencode-pty daemon`）。
+  - 如果不加 `--standalone` 且不屏蔽状态文件，沙盒里只跑了个 TUI 前端，所有文件写入和命令执行仍由宿主机后台服务执行，沙盒完全无效。
+  - 脚本采取三层防线：默认/自动注入 `--standalone`、`--tmpfs ~/.local/state/opencode/pty` 隔离 PTY 状态、用 `--ro-bind-data` 将 `~/.local/state/opencode/service.json` 与 `~/.config/opencode/service.json` 置空只读（须按 `[[ -e ... ]]` 判断存在后再挂载，避免在宿主机创建空占位文件；且放在 `--bind "$WORKDIR"` 之后防止被覆盖）。
+  - 注意不要用 `--ro-bind /dev/null <file>` 遮蔽普通文件：在 `nodev` 挂载上打开设备节点会报 `Permission denied`；改用 `--ro-bind-data <fd> <file>` + `3</dev/null` 挂载 0 字节只读常规文件更干净。
+- **`/tmp` 必须用 `--tmpfs` 而非 `--bind`，也不能直接只读**：
+  - `--bind /tmp /tmp` 会直接穿透宿主机 `/tmp` 并暴露宿主机 `opencode-pty` socket。
+  - 若去掉 `--tmpfs /tmp` 让 `/tmp` 跟着 `/` 只读，不仅会读到宿主机 `/tmp` 文件，还会让 `opencode-pty`、bash heredoc、编译/测试工具因无法写 `/tmp` 报错。
+- **工作目录约束**：
+  - 禁止在 `/` 下运行；尽量不要在 `$HOME` 根目录直接运行（会把整个家目录挂成可写，脚本会打印警告）。
+
+### 与宿主机普通 `opencode` 并行运行及安全边界
+
+- **并行运行互不干扰**：宿主机 `opencode` 连 `opencode serve --service`，`opencode-sandbox` 跑独立 `--standalone` 与私有 `pty`/`/tmp`，先开宿主机 `opencode` 再开 `opencode-sandbox` 不会抢端口也不会顶掉宿主机服务。
+- **共享会话库注意**：两边共享 `~/.local/share/opencode/opencode.db`（SQLite WAL 模式支持多进程并发）和 `prompt-history.jsonl`，会话记录互通，但**不要在两边同时 `-s` 续聊同一个 session ID**。
+- **安全边界定位**：
+  - 当前是“工作区外**只读** + 共享状态目录”，兼顾 `~/miniconda3`、`~/.local/bin` 等家目录工具可用性，适合防 Agent 误改/误删工作区外文件。
+  - 若还希望禁止**读取**敏感目录，可在 `ARGS` 中追加 `--tmpfs "$HOME/.ssh" --tmpfs "$HOME/.gnupg"`。
+  - 若需在沙盒内运行不可信恶意代码，应将三个可写状态/缓存目录改为独立沙盒路径（如 `~/.local/share/opencode-sandbox` 等），防止通过共享缓存反向污染宿主机 `opencode`。
+
+### 快速验证方法
+
+```bash
+# 在项目目录执行，验证：宿主机 /tmp 不可见、工作区外不可写、工作区内可写
+touch /tmp/host_probe
+opencode-sandbox bash -c '
+  test ! -e /tmp/host_probe && echo "宿主机/tmp已隐藏"
+  ! touch ~/outside_probe 2>/dev/null && echo "工作区外已只读"
+  touch /tmp/sandbox_only && echo "沙盒私有/tmp可写"
+'
+test ! -e /tmp/sandbox_only && echo "宿主机/tmp未被写入"
+rm -f /tmp/host_probe
+```
