@@ -47,7 +47,7 @@ OpenCode 全局指令文件，所有会话自动加载，无需在 `opencode.jso
 `bwrap` 按参数顺序逐层覆盖挂载，后挂载的规则覆盖先挂载的同一路径：
 
 1. `--ro-bind / /`：从根 `/` 开始全盘只读（含 `/etc`、`/usr`、`/var`、`/mnt`、`/home` 及其子挂载点）。
-2. `--dev /dev --tmpfs /dev/shm --proc /proc --unshare-pid --new-session --die-with-parent`：隔离 PID 命名空间、提供干净的 `/dev` 与 `/dev/shm`、随父进程退出自动清理。
+2. `--dev /dev --tmpfs /dev/shm --proc /proc --unshare-pid --die-with-parent`：隔离 PID 命名空间、提供干净的 `/dev` 与 `/dev/shm`、随父进程退出自动清理。
 3. `--tmpfs /tmp --tmpfs /var/tmp`：给沙盒盖一层独立的内存空目录，不与 `--ro-bind / /` 冲突——宿主机 `/tmp` 与 `/var/tmp` 完全不可见且不可写，沙盒内临时文件退出即销毁。
 4. `--bind "$WORKDIR" "$WORKDIR" --chdir "$WORKDIR"`：仅放开当前工作目录可写（用 `pwd -P` 解析软链接；即使工作目录位于 `/tmp/某子目录` 下也能正确挂载到 `tmpfs` 之上）。
 5. 挂入 OpenCode 必需的 3 个可写状态/缓存目录：`~/.local/share/opencode`、`~/.local/state/opencode`、`~/.cache/opencode`。
@@ -64,6 +64,9 @@ OpenCode 全局指令文件，所有会话自动加载，无需在 `opencode.jso
   - 若去掉 `--tmpfs /tmp` 让 `/tmp` 跟着 `/` 只读，不仅会读到宿主机 `/tmp` 文件，还会让 `opencode-pty`、bash heredoc、编译/测试工具因无法写 `/tmp` 报错。
 - **工作目录约束**：
   - 禁止在 `/` 下运行；尽量不要在 `$HOME` 根目录直接运行（会把整个家目录挂成可写，脚本会打印警告）。
+- **不要加 `--new-session`（否则缩放终端画面错乱）**：
+  - `--new-session` 会调用 `setsid()` 使沙盒进程脱离控制终端前台进程组，终端窗口缩放时内核发出的 `SIGWINCH` 无法送达沙盒内的 TUI，导致画面不跟随缩放并出现错位/花屏。
+  - `--new-session` 原本用于防御旧内核的 `TIOCSTI` 终端注入；Linux 6.2+ 默认 `dev.tty.legacy_tiocsti=0` 已在内核层禁用非特权 `TIOCSTI`，因此去掉 `--new-session` 既解决缩放问题也不引入 `TIOCSTI` 风险。
 
 ### 与宿主机普通 `opencode` 并行运行及安全边界
 
