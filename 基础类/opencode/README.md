@@ -31,16 +31,31 @@ OpenCode 全局指令文件，所有会话自动加载，无需在 `opencode.jso
 
 ## `opencode-sandbox` → `~/bin/opencode-sandbox`
 
-用 Bubblewrap（`bwrap`）把 OpenCode 限制在当前项目目录内可写，防止 Agent 误改工作区外文件与宿主机 `/tmp`。
+用 Bubblewrap（`bwrap`）把 OpenCode 限制在当前项目目录内可写，防止 Agent 误改工作区外文件与宿主机 `/tmp`。权限层面默认全放行（`--auto` + allow-all），安全边界完全由文件系统隔离承担。
 
 ### 部署与用法
 
 - 安装 `bubblewrap`，将脚本放到 `~/bin/opencode-sandbox` 并 `chmod +x ~/bin/opencode-sandbox`（确保 `~/bin` 在 `PATH` 中）。
 - 常用命令（进入具体项目目录后运行）：
-  - `opencode-sandbox`：以 `opencode --standalone` 启动沙盒会话。
-  - `opencode-sandbox --auto` / `opencode-sandbox -c`：以 `-` 开头的参数自动透传给 `opencode --standalone`。
-  - `opencode-sandbox opencode run "..."`：显式调用 `opencode` 时，若未指定 `--standalone`/`--server` 会自动补上 `--standalone`。
+  - `opencode-sandbox`：以 `opencode --standalone --auto` 启动沙盒会话（默认全放行）。
+  - `opencode-sandbox -c`：以 `-` 开头的参数透传给 `opencode --standalone --auto`；`--auto` 已默认开启，无需再手动加。
+  - `opencode-sandbox opencode run "..."`：显式调用 `opencode` 时，若未指定 `--standalone`/`--server` 会自动补上 `--standalone`；`run` 子命令额外补 `--auto`。
   - `opencode-sandbox bash` 或 `opencode-sandbox -- <命令> [参数...]`：在沙盒内执行任意命令。
+
+### 权限全放行
+
+- 启动参数默认带 `--auto`：自动批准所有未被显式 `deny` 的请求。
+- 同时通过环境变量注入 allow-all 规则，不写宿主机配置文件：
+
+  ```bash
+  export OPENCODE_CONFIG_CONTENT='{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'
+  ```
+
+  该规则最后加载，会覆盖默认的 `.env` `ask`，也会覆盖项目和全局 `permissions` 里的 `ask`/`deny`（agent 级规则仍在它之后生效），因此不依赖 TUI 的 auto 开关。
+- 注意：
+  - OpenCode 自身会在每个 agent 规则末尾追加 `browser` 与 `skill browser` 的 `deny`，属于硬编码，无法通过配置去掉；当前 TUI 没有 browser 工具，实际不影响。
+  - `policies` 里的硬拒绝仍然生效，不会被 allow-all 覆盖。
+  - 其他子命令（如 `debug`、`models`）不接受 `--auto`，脚本只在根级命令和 `run` 子命令注入，避免 `Unrecognized flag`。
 
 ### 隔离原理（分层挂载）
 
@@ -73,7 +88,7 @@ OpenCode 全局指令文件，所有会话自动加载，无需在 `opencode.jso
 - **并行运行互不干扰**：宿主机 `opencode` 连 `opencode serve --service`，`opencode-sandbox` 跑独立 `--standalone` 与私有 `pty`/`/tmp`，先开宿主机 `opencode` 再开 `opencode-sandbox` 不会抢端口也不会顶掉宿主机服务。
 - **共享会话库注意**：两边共享 `~/.local/share/opencode/opencode.db`（SQLite WAL 模式支持多进程并发）和 `prompt-history.jsonl`，会话记录互通，但**不要在两边同时 `-s` 续聊同一个 session ID**。
 - **安全边界定位**：
-  - 当前是“工作区外**只读** + 共享状态目录”，兼顾 `~/miniconda3`、`~/.local/bin` 等家目录工具可用性，适合防 Agent 误改/误删工作区外文件。
+  - 当前是“工作区外**只读** + 共享状态目录 + 权限全放行”，兼顾 `~/miniconda3`、`~/.local/bin` 等家目录工具可用性；它防的是 Agent 误改/误删工作区外文件，不是命令审计或 prompt 拦截。
   - 若还希望禁止**读取**敏感目录，可在 `ARGS` 中追加 `--tmpfs "$HOME/.ssh" --tmpfs "$HOME/.gnupg"`。
   - 若需在沙盒内运行不可信恶意代码，应将三个可写状态/缓存目录改为独立沙盒路径（如 `~/.local/share/opencode-sandbox` 等），防止通过共享缓存反向污染宿主机 `opencode`。
 
@@ -89,4 +104,9 @@ opencode-sandbox bash -c '
 '
 test ! -e /tmp/sandbox_only && echo "宿主机/tmp未被写入"
 rm -f /tmp/host_probe
+```
+
+```bash
+# 验证权限规则已注入（应能看到 permissions allow-all）
+opencode-sandbox opencode debug config
 ```

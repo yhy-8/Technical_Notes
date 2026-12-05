@@ -5,14 +5,15 @@ if [[ $# -gt 0 && ( "$1" == "-h" || "$1" == "--help" ) ]]; then
   cat <<'EOF'
 用法: opencode-sandbox [opencode参数... | 命令 [参数...]]
 
-  不带参数        ：在当前目录启动沙盒并运行 opencode --standalone
-  以 - 开头参数   ：透传给 opencode --standalone，例如
+  不带参数        ：在当前目录启动沙盒并运行 opencode --standalone --auto
+  以 - 开头参数   ：透传给 opencode --standalone --auto，例如
                     opencode-sandbox -c
-                    opencode-sandbox --auto
   带命令          ：在当前目录的沙盒里运行该命令，例如
                     opencode-sandbox bash
                     opencode-sandbox opencode run "hello"
                     opencode-sandbox -- <命令> [参数...]
+
+  默认全放行：自动附加 --auto，并注入 allow-all 权限规则（不修改宿主机配置）
 
 隔离规则：
   - 仅当前工作目录、opencode 状态目录、沙盒私有 /tmp 与 /var/tmp 可写
@@ -43,6 +44,10 @@ for d in "${OPENCODE_RW_DIRS[@]}"; do
   mkdir -p "$d"
 done
 mkdir -p "$HOME/.local/state/opencode/pty"
+
+# 权限全放行：追加 allow-all 规则，覆盖 .env 等默认 ask。
+# 只作用于沙盒内的 opencode 进程，不写宿主机配置文件。
+export OPENCODE_CONFIG_CONTENT='{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'
 
 ARGS=(
   --ro-bind / /
@@ -75,31 +80,45 @@ if [[ -e "$HOME/.config/opencode/service.json" ]]; then
 fi
 
 # 命令解析：
-# - 无参数：运行 opencode --standalone
+# - 无参数：运行 opencode --standalone --auto
 # - `-- <cmd>...`：强制按自定义命令运行
-# - `-...`：作为 opencode --standalone 的参数
-# - `opencode ...`：若未指定 --standalone/--server，自动补上 --standalone
+# - `-...`：作为 opencode --standalone --auto 的参数
+# - `opencode ...`：若未指定 --standalone/--server，自动补上 --standalone；
+#   根级参数或 run 子命令再补 --auto（其他子命令不接受 --auto，不能硬塞）
 # - 其他：作为自定义命令在沙盒内执行
 if [[ $# -eq 0 ]]; then
-  set -- opencode --standalone
+  set -- opencode --standalone --auto
 elif [[ "$1" == "--" ]]; then
   shift
   if [[ $# -eq 0 ]]; then
-    set -- opencode --standalone
+    set -- opencode --standalone --auto
   fi
 elif [[ "$1" == -* ]]; then
-  set -- opencode --standalone "$@"
+  set -- opencode --standalone --auto "$@"
 elif [[ "$1" == "opencode" ]]; then
+  shift
   has_mode=0
-  for arg in "${@:2}"; do
+  for arg in "$@"; do
     if [[ "$arg" == "--standalone" || "$arg" == "--server" || "$arg" == --server=* ]]; then
       has_mode=1
       break
     fi
   done
+
+  new=(opencode)
   if [[ $has_mode -eq 0 ]]; then
-    set -- opencode --standalone "${@:2}"
+    new+=(--standalone)
   fi
+  if [[ $# -eq 0 || "$1" == -* ]]; then
+    # 根级参数（无子命令）
+    new+=(--auto "$@")
+  elif [[ "$1" == "run" ]]; then
+    # run 子命令原生支持 --auto
+    new+=("$1" --auto "${@:2}")
+  else
+    new+=("$@")
+  fi
+  set -- "${new[@]}"
 fi
 
 exec bwrap "${ARGS[@]}" -- "$@" 3</dev/null 4</dev/null
