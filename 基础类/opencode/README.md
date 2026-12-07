@@ -2,7 +2,7 @@
 
 OpenCode：https://github.com/anomalyco/opencode
 
-本目录是 `~/.config/opencode/` 与 `~/bin/opencode-sandbox` 相关文件的副本与说明。
+本目录是 `~/.config/opencode/`、`~/bin/opencode-sandbox` 与 `~/bin/oc` 相关文件的副本与说明。
 
 ## `deepseek-search/index.ts` → `~/.config/opencode/plugins/deepseek-search/index.ts`
 
@@ -31,82 +31,88 @@ OpenCode 全局指令文件，所有会话自动加载，无需在 `opencode.jso
 
 ## `opencode-sandbox` → `~/bin/opencode-sandbox`
 
-用 Bubblewrap（`bwrap`）把 OpenCode 限制在当前项目目录内可写，防止 Agent 误改工作区外文件与宿主机 `/tmp`。权限层面默认全放行（`--auto` + allow-all），安全边界完全由文件系统隔离承担。
+用 Bubblewrap（`bwrap`）把 OpenCode 后端服务（`opencode serve`）限制在当前项目目录内可写，防止 Agent 误改工作区外文件与宿主机 `/tmp`。采用「沙盒内常驻后端 + 宿主机薄 TUI 客户端（`--server`）」架构，终端关闭后沙盒后端继续常驻（手动 `stop` 或重启后清空），支持 PC 与手机 SSH 随时接入。
 
 ### 部署与用法
 
 - 安装 `bubblewrap`，将脚本放到 `~/bin/opencode-sandbox` 并 `chmod +x ~/bin/opencode-sandbox`（确保 `~/bin` 在 `PATH` 中）。
-- 常用命令（进入具体项目目录后运行）：
-  - `opencode-sandbox`：以 `opencode --standalone --auto` 启动沙盒会话（默认全放行）。
-  - `opencode-sandbox -c`：以 `-` 开头的参数透传给 `opencode --standalone --auto`；`--auto` 已默认开启，无需再手动加。
-  - `opencode-sandbox opencode run "..."`：显式调用 `opencode` 时，若未指定 `--standalone`/`--server` 会自动补上 `--standalone`；`run` 子命令额外补 `--auto`。
-  - `opencode-sandbox bash` 或 `opencode-sandbox -- <命令> [参数...]`：在沙盒内执行任意命令。
+- 常用命令（进入具体项目目录后运行，不接受额外透传参数）：
+  - `opencode-sandbox`：按当前目录启动（或复用已运行的）沙盒内 `opencode serve`，并以薄客户端 `opencode --server <url> --auto` 接入。
+  - `opencode-sandbox ls`：列出当前所有运行中的项目沙盒服务（PID、端口、启动时间、工作目录），并自动清理失效记录。
+  - `opencode-sandbox stop`：停止当前目录对应的沙盒服务。
+  - `opencode-sandbox stop --all`：停止所有运行中的沙盒服务。
 
-### 权限全放行
+### 权限放行与交互保留
 
-- 启动参数默认带 `--auto`：自动批准所有未被显式 `deny` 的请求。
-- 同时通过环境变量注入 allow-all 规则，不写宿主机配置文件：
+- 客户端默认带 `--auto`：自动批准所有未被显式 `deny` 的权限请求（`permission.asked`）。
+- 沙盒内 `opencode serve` 通过环境变量注入针对性放行规则，不写宿主机配置文件：
 
-  ```bash
-  export OPENCODE_CONFIG_CONTENT='{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'
+  ```json
+  {"permissions":[
+    {"action":"read","resource":"*.env","effect":"allow"},
+    {"action":"read","resource":"*.env.*","effect":"allow"},
+    {"action":"external_directory","resource":"*","effect":"allow"}
+  ]}
   ```
 
-  该规则最后加载，会覆盖默认的 `.env` `ask`，也会覆盖项目和全局 `permissions` 里的 `ask`/`deny`（agent 级规则仍在它之后生效），因此不依赖 TUI 的 auto 开关。
-- 注意：
-  - OpenCode 自身会在每个 agent 规则末尾追加 `browser` 与 `skill browser` 的 `deny`，属于硬编码，无法通过配置去掉；当前 TUI 没有 browser 工具，实际不影响。
-  - `policies` 里的硬拒绝仍然生效，不会被 allow-all 覆盖。
-  - 其他子命令（如 `debug`、`models`）不接受 `--auto`，脚本只在根级命令和 `run` 子命令注入，避免 `Unrecognized flag`。
+- 权限边界说明：
+  - `question` 工具（AI 向用户提问、单选/多选表单）走独立的 `Form` 机制，不受 `--auto` 影响，交互选择正常弹出。
+  - `build` Agent 默认规则本身为 `*:*:allow`，叠加上述规则后全程无权限弹窗阻塞（后台无人值守时读 `.env` 也不会挂起）。
+  - `plan`（禁止编辑代码）与 `explore`（只读探索）等 Agent 的内置 `deny` 约束保持生效。
+  - OpenCode 内置的 `browser` / `skill browser` 拒绝规则与 `policies` 硬拒绝不受影响。
 
-### 隔离原理（分层挂载）
+### 架构与隔离原理（分层挂载）
 
-`bwrap` 按参数顺序逐层覆盖挂载，后挂载的规则覆盖先挂载的同一路径：
+- **前后端分离**：
+  - 后端：`setsid bwrap ... opencode serve --hostname 127.0.0.1 --port <随机端口>` 在后台常驻运行，配合文件锁防止同目录重复启动；每个项目沙盒生成独立随机 `OPENCODE_PASSWORD`，元数据写入 `~/.local/state/opencode/sandboxes/<workdir_hash>.json`（目录 `0700`、文件 `0600`）。
+  - 前端：宿主机直接运行 `OPENCODE_PASSWORD=<pw> opencode --server http://127.0.0.1:<port> --auto`，所有工具调用（shell、文件读写、MCP、插件、PTY）均在沙盒内后端执行；前端处于宿主机原生终端，窗口缩放（`SIGWINCH`）、滚轮与剪贴板均按原生终端行为工作，无需依赖 `tmux`。
+- **`bwrap` 分层挂载顺序**（后挂载规则覆盖先挂载的同一路径）：
+  1. `--ro-bind / /`：从根 `/` 开始全盘只读（含 `/etc`、`/usr`、`/var`、`/mnt`、`/home` 及其子挂载点）。
+  2. `--dev /dev --tmpfs /dev/shm --proc /proc --unshare-pid`：隔离 PID 命名空间并提供干净的 `/dev` 与 `/dev/shm`；不加 `--die-with-parent`，使沙盒后端在终端关闭后继续存活。
+  3. `--tmpfs /tmp --tmpfs /var/tmp`：独立内存空目录，宿主机 `/tmp` 与 `/var/tmp` 完全不可见且不可写，沙盒内临时文件随服务停止即销毁。
+  4. `--bind "$WORKDIR" "$WORKDIR" --chdir "$WORKDIR"`：仅放开当前工作目录可写（用 `pwd -P` 解析软链接；即使工作目录位于 `/tmp` 子目录下也能正确挂载到 `tmpfs` 之上）。
+  5. 挂入 OpenCode 必需的 3 个可写状态/缓存目录：`~/.local/share/opencode`、`~/.local/state/opencode`、`~/.cache/opencode`。
+  6. 遮蔽敏感状态路径（必须位于 `--bind` 之后防止被覆盖）：
+     - `--tmpfs ~/.local/state/opencode/pty`：隔离沙盒内 PTY 状态与宿主机 PTY daemon。
+     - `--tmpfs ~/.local/state/opencode/sandboxes`：防止沙盒内进程读取其他项目沙盒的端口与密码并经 `127.0.0.1` 横向访问其他沙盒。
+     - `--ro-bind-data <fd>`（配合 `</dev/null`）：将 `~/.local/state/opencode/service.json` 与 `~/.config/opencode/service.json` 置空只读（仅在文件存在时挂载，避免在宿主机创建空占位文件，且避开 `--ro-bind /dev/null` 在 `nodev` 挂载上触发 `Permission denied` 的问题），防止沙盒内进程连回宿主机无沙盒后台服务。
 
-1. `--ro-bind / /`：从根 `/` 开始全盘只读（含 `/etc`、`/usr`、`/var`、`/mnt`、`/home` 及其子挂载点）。
-2. `--dev /dev --tmpfs /dev/shm --proc /proc --unshare-pid --die-with-parent`：隔离 PID 命名空间、提供干净的 `/dev` 与 `/dev/shm`、随父进程退出自动清理。
-3. `--tmpfs /tmp --tmpfs /var/tmp`：给沙盒盖一层独立的内存空目录，不与 `--ro-bind / /` 冲突——宿主机 `/tmp` 与 `/var/tmp` 完全不可见且不可写，沙盒内临时文件退出即销毁。
-4. `--bind "$WORKDIR" "$WORKDIR" --chdir "$WORKDIR"`：仅放开当前工作目录可写（用 `pwd -P` 解析软链接；即使工作目录位于 `/tmp/某子目录` 下也能正确挂载到 `tmpfs` 之上）。
-5. 挂入 OpenCode 必需的 3 个可写状态/缓存目录：`~/.local/share/opencode`、`~/.local/state/opencode`、`~/.cache/opencode`。
+### 工作目录、并发与安全边界
 
-### 关键防逃逸与避坑细节
-
-- **必须屏蔽宿主机后台服务并强制 `--standalone`**（最容易导致沙盒彻底失效的坑）：
-  - OpenCode 默认会通过 `~/.local/state/opencode/service.json` 连接宿主机后台无沙盒运行的 `opencode serve --service`（及 `/tmp/opencode-pty-<uid>/*.sock` 的 `opencode-pty daemon`）。
-  - 如果不加 `--standalone` 且不屏蔽状态文件，沙盒里只跑了个 TUI 前端，所有文件写入和命令执行仍由宿主机后台服务执行，沙盒完全无效。
-  - 脚本采取三层防线：默认/自动注入 `--standalone`、`--tmpfs ~/.local/state/opencode/pty` 隔离 PTY 状态、用 `--ro-bind-data` 将 `~/.local/state/opencode/service.json` 与 `~/.config/opencode/service.json` 置空只读（须按 `[[ -e ... ]]` 判断存在后再挂载，避免在宿主机创建空占位文件；且放在 `--bind "$WORKDIR"` 之后防止被覆盖）。
-  - 注意不要用 `--ro-bind /dev/null <file>` 遮蔽普通文件：在 `nodev` 挂载上打开设备节点会报 `Permission denied`；改用 `--ro-bind-data <fd> <file>` + `3</dev/null` 挂载 0 字节只读常规文件更干净。
-- **`/tmp` 必须用 `--tmpfs` 而非 `--bind`，也不能直接只读**：
-  - `--bind /tmp /tmp` 会直接穿透宿主机 `/tmp` 并暴露宿主机 `opencode-pty` socket。
-  - 若去掉 `--tmpfs /tmp` 让 `/tmp` 跟着 `/` 只读，不仅会读到宿主机 `/tmp` 文件，还会让 `opencode-pty`、bash heredoc、编译/测试工具因无法写 `/tmp` 报错。
-- **工作目录约束**：
-  - 禁止在 `/` 下运行；尽量不要在 `$HOME` 根目录直接运行（会把整个家目录挂成可写，脚本会打印警告）。
-- **不要加 `--new-session`（否则缩放终端画面错乱）**：
-  - `--new-session` 会调用 `setsid()` 使沙盒进程脱离控制终端前台进程组，终端窗口缩放时内核发出的 `SIGWINCH` 无法送达沙盒内的 TUI，导致画面不跟随缩放并出现错位/花屏。
-  - `--new-session` 原本用于防御旧内核的 `TIOCSTI` 终端注入；Linux 6.2+ 默认 `dev.tty.legacy_tiocsti=0` 已在内核层禁用非特权 `TIOCSTI`，因此去掉 `--new-session` 既解决缩放问题也不引入 `TIOCSTI` 风险。
-
-### 与宿主机普通 `opencode` 并行运行及安全边界
-
-- **并行运行互不干扰**：宿主机 `opencode` 连 `opencode serve --service`，`opencode-sandbox` 跑独立 `--standalone` 与私有 `pty`/`/tmp`，先开宿主机 `opencode` 再开 `opencode-sandbox` 不会抢端口也不会顶掉宿主机服务。
-- **共享会话库注意**：两边共享 `~/.local/share/opencode/opencode.db`（SQLite WAL 模式支持多进程并发）和 `prompt-history.jsonl`，会话记录互通，但**不要在两边同时 `-s` 续聊同一个 session ID**。
+- **工作目录约束**：禁止在 `/` 下运行；在 `$HOME` 根目录运行会打印警告（整个家目录将可写）。
+- **与宿主机普通 `opencode` 并行运行**：宿主机 `opencode` 连宿主机 `service.json` 对应的后台服务，各项目沙盒使用独立端口、密码与私有 `pty`/`/tmp`，互不抢端口、互不干扰。
+- **共享会话库说明**：宿主机与各项目沙盒共享 `~/.local/share/opencode/opencode.db`（SQLite WAL 模式支持多进程并发）和 `prompt-history.jsonl`。会话记录本身不绑定特定后端，在某项目沙盒的 TUI 中切换到其他项目的历史会话时，后端仍停留在原项目沙盒内（对其他项目目录只读）；要写入其他项目需接入对应项目的沙盒。
+- **本机代理绕过**：脚本内部探测 `127.0.0.1:<port>/api/info` 时显式绕过 `http_proxy` / `https_proxy`，避免被本机代理拦截。
 - **安全边界定位**：
-  - 当前是“工作区外**只读** + 共享状态目录 + 权限全放行”，兼顾 `~/miniconda3`、`~/.local/bin` 等家目录工具可用性；它防的是 Agent 误改/误删工作区外文件，不是命令审计或 prompt 拦截。
-  - 若还希望禁止**读取**敏感目录，可在 `ARGS` 中追加 `--tmpfs "$HOME/.ssh" --tmpfs "$HOME/.gnupg"`。
-  - 若需在沙盒内运行不可信恶意代码，应将三个可写状态/缓存目录改为独立沙盒路径（如 `~/.local/share/opencode-sandbox` 等），防止通过共享缓存反向污染宿主机 `opencode`。
+  - 当前为“工作区外**只读** + 共享状态目录 + 权限无阻”，兼顾 `~/miniconda3`、`~/.local/bin` 等家目录工具可用性，防护目标是防止 Agent 误改/误删工作区外文件。
+  - 若需禁止读取敏感目录，可在 `bwrap` 参数中追加 `--tmpfs "$HOME/.ssh" --tmpfs "$HOME/.gnupg"`。
+  - 若需运行不可信恶意代码，应将三个可写状态/缓存目录改为独立沙盒路径，防止通过共享缓存反向影响宿主机 `opencode`。
+
+## `oc` → `~/bin/oc`
+
+用于在任意目录（尤其是手机 SSH 登录后）快速接入正在运行的沙盒会话或宿主机 OpenCode。直接输入 `oc` 运行（不接受额外参数）。将脚本放到 `~/bin/oc` 并 `chmod +x ~/bin/oc`（确保 `~/bin` 在 `PATH` 中，且 shell 配置中没有同名 `alias oc` 遮蔽）。
+
+- **存在活跃沙盒（数量 > 0）**：
+  - 扫描 `~/.local/state/opencode/sandboxes/*.json` 并校验进程与 `/api/info` 存活状态（自动清理失效记录）。
+  - 列出所有活跃沙盒的项目名、路径与端口（当前目录命中的沙盒排在第 1 位并标记 `[当前目录]`，其余按最近使用时间倒序），并在末尾提供「全局（宿主机 `opencode -c`）」选项。
+  - 默认回车选第 1 项，选定沙盒后以 `OPENCODE_PASSWORD=<pw> opencode --server <url> --auto -c "$WORKDIR"` 接入；选定全局则执行 `opencode -c`。
+- **没有活跃沙盒（数量 == 0）**：直接执行 `opencode -c`。
 
 ### 快速验证方法
 
 ```bash
-# 在项目目录执行，验证：宿主机 /tmp 不可见、工作区外不可写、工作区内可写
-touch /tmp/host_probe
-opencode-sandbox bash -c '
-  test ! -e /tmp/host_probe && echo "宿主机/tmp已隐藏"
-  ! touch ~/outside_probe 2>/dev/null && echo "工作区外已只读"
-  touch /tmp/sandbox_only && echo "沙盒私有/tmp可写"
-'
-test ! -e /tmp/sandbox_only && echo "宿主机/tmp未被写入"
-rm -f /tmp/host_probe
-```
+# 1. 在项目目录启动沙盒（Ctrl+C 或退出 TUI 后，后台沙盒服务仍常驻）并查看列表
+opencode-sandbox
+opencode-sandbox ls
 
-```bash
-# 验证权限规则已注入（应能看到 permissions allow-all）
-opencode-sandbox opencode debug config
+# 2. 在任意目录运行 oc 查看选择菜单（输入 q 退出）
+oc
+
+# 3. 验证权限规则（build 放行 .env/question，plan 保持 edit deny）
+# 通过 ~/.local/state/opencode/sandboxes/<hash>.json 中的 url/password 执行：
+OPENCODE_PASSWORD="<password>" opencode --server "http://127.0.0.1:<port>" debug agents
+
+# 4. 停止当前目录沙盒或全部沙盒
+opencode-sandbox stop
+opencode-sandbox stop --all
 ```

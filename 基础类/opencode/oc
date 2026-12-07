@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -gt 0 ]]; then
+  if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    echo "用法: oc  （有活跃沙盒时选择接入沙盒或全局；无活跃沙盒时直接运行 opencode -c）"
+    exit 0
+  fi
+  echo "oc: 不接受额外参数（直接输入 oc 即可）" >&2
+  exit 1
+fi
+
+SANDBOX_DIR="$HOME/.local/state/opencode/sandboxes"
+
+if [[ ! -d "$SANDBOX_DIR" ]]; then
+  exec opencode -c
+fi
+
+CWD="$(pwd -P)"
+
+# 扫描存活的沙盒服务，顺手清理已失效记录；按「当前目录命中优先 + 最近使用倒序」排列
+mapfile -t ACTIVE < <(python3 - "$SANDBOX_DIR" "$CWD" <<'PY'
+import base64, glob, json, os, sys, urllib.request
+
+sandbox_dir, cwd = sys.argv[1], sys.argv[2]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+items = []
+
+for meta in glob.glob(os.path.join(sandbox_dir, "*.json")):
+    alive = False
+    try:
+        with open(meta, "r") as f:
+            d = json.load(f)
+        pid = int(d.get("pid", 0))
+        url = str(d.get("url", ""))
+        pw = str(d.get("password", ""))
+        workdir = str(d.get("workdir", ""))
+        port = str(d.get("port", ""))
+        last_used = int(d.get("last_used", 0))
+
+        if pid > 0 and url and pw and workdir:
+            os.kill(pid, 0)
+            cmdline_path = f"/proc/{pid}/cmdline"
+            if os.path.exists(cmdline_path):
+                cmd = open(cmdline_path, "rb").read().decode("utf-8", "ignore")
+                if "bwrap" not in cmd and "opencode" not in cmd:
+                    raise RuntimeError("pid reused")
+            auth = base64.b64encode(f"opencode:{pw}".encode()).decode()
+            req = urllib.request.Request(
+                url.rstrip("/") + "/api/info",
+                headers={"Authorization": f"Basic {auth}"},
+            )
+            with opener.open(req, timeout=2) as resp:
+                if resp.status == 200:
+                    alive = True
+    except Exception:
+        alive = False
+
+    if alive:
+        is_cwd = 1 if (cwd == workdir or cwd.startswith(workdir.rstrip("/") + "/")) else 0
+        items.append((is_cwd, last_used, meta, workdir, url, port, pw))
+    else:
+        stem = meta[:-5]
+        for p in (meta, stem + ".log", stem + ".lock"):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+items.sort(key=lambda x: (-x[0], -x[1], x[3]))
+for is_cwd, _, meta, workdir, url, port, pw in items:
+    print(f"{meta}\t{workdir}\t{url}\t{port}\t{pw}\t{is_cwd}")
+PY
+)
+
+if [[ ${#ACTIVE[@]} -eq 0 ]]; then
+  exec opencode -c
+fi
+
+echo "检测到 ${#ACTIVE[@]} 个活跃沙盒，请选择要接入的环境："
+idx=1
+for row in "${ACTIVE[@]}"; do
+  IFS=$'\t' read -r _meta _workdir _url _port _pw _is_cwd <<< "$row"
+  name="$(basename "$_workdir")"
+  tag=""
+  if [[ "$_is_cwd" == "1" ]]; then
+    tag=" [当前目录]"
+  fi
+  printf "  %d) %s%s  (%s, :%s)\n" "$idx" "$name" "$tag" "$_workdir" "$_port"
+  idx=$((idx + 1))
+done
+global_idx=$idx
+printf "  %d) 全局 (宿主机 opencode -c)\n" "$global_idx"
+
+while true; do
+  read -r -p "选择 [1-$global_idx，默认 1，q 退出]: " choice
+  choice="${choice:-1}"
+  if [[ "$choice" == "q" || "$choice" == "Q" ]]; then
+    exit 0
+  fi
+  if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= global_idx )); then
+    break
+  fi
+  echo "无效选项: $choice"
+done
+
+if (( choice == global_idx )); then
+  exec opencode -c
+fi
+
+selected="${ACTIVE[$((choice - 1))]}"
+IFS=$'\t' read -r META WORKDIR URL PORT PW _IS_CWD <<< "$selected"
+
+python3 -c '
+import json, os, sys, time
+path = sys.argv[1]
+with open(path, "r") as f:
+    d = json.load(f)
+d["last_used"] = int(time.time())
+tmp = path + ".tmp." + str(os.getpid())
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(d, f, ensure_ascii=False)
+os.replace(tmp, path)
+' "$META" 2>/dev/null || true
+
+OPENCODE_PASSWORD="$PW" exec opencode --server "$URL" --auto -c "$WORKDIR"
