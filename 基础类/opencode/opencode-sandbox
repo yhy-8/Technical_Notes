@@ -60,14 +60,14 @@ stop_one_meta() {
   workdir="$(json_get "$meta" workdir)"
   port="$(json_get "$meta" port)"
 
-  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-    kill -TERM "$pid" 2>/dev/null || true
+  if [[ -n "$pid" ]] && { kill -0 -- -"$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; }; then
+    kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
     for _ in $(seq 1 30); do
-      kill -0 "$pid" 2>/dev/null || break
+      kill -0 -- -"$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null || break
       sleep 0.1
     done
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -KILL "$pid" 2>/dev/null || true
+    if kill -0 -- -"$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then
+      kill -KILL -- -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
     fi
     echo "已停止沙盒: ${workdir:-未知目录} (PID $pid, port ${port:-?})"
   else
@@ -247,7 +247,7 @@ start_or_reuse_sandbox() {
   done
 
   if [[ $ready -ne 1 ]]; then
-    kill -TERM "$pid" 2>/dev/null || true
+    kill -TERM -- -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
     echo "opencode-sandbox: 沙盒后端启动失败，日志如下：" >&2
     tail -n 30 "$logfile" >&2 || true
     flock -u 9
