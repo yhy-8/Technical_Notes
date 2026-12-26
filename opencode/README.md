@@ -21,14 +21,6 @@ OpenCode：https://github.com/anomalyco/opencode
 - `plugins` 里加 `"./plugins/deepseek-search"`。
 - 不用配 `websearch.provider`，插件在 `setup` 里已 `editor.default.set("deepseek")`。
 
-## `AGENTS.md` → `~/.config/opencode/AGENTS.md`
-
-OpenCode 全局指令文件，所有会话自动加载，无需在 `opencode.json` 中额外配置；与项目级 `AGENTS.md` 叠加，冲突时以项目级为准。
-
-- **内容约定**：工作原则（先证伪再采纳、不确定就问、最简实现、先定验证标准）、Python `aiagent` conda 环境、本机 `127.0.0.1:7890` 代理。
-- **Python 环境说明**：默认非交互 shell 的 `python` 指向 `base`（3.13）而非 `aiagent`（3.12），因此约定显式使用 `/home/a/miniconda3/envs/aiagent/bin/python`。
-- **与沙盒配合**：`opencode-sandbox` 下 `/home/a/miniconda3` 为只读，可正常跑 Python / pytest，给 `aiagent` 安装依赖需在沙盒外执行；高危文件写入已由内核只读沙盒硬隔离，无需额外在指令里做 bash 确认约束。
-
 ## `opencode-sandbox` → `~/bin/opencode-sandbox`
 
 用 Bubblewrap（`bwrap`）把 OpenCode 后端服务（`opencode serve`）限制在当前项目目录内可写，防止 Agent 误改工作区外文件与宿主机 `/tmp`。采用「沙盒内常驻后端 + 宿主机薄 TUI 客户端（`--server`）」架构，终端关闭后沙盒后端继续常驻（手动 `stop` 或重启后清空），支持 PC 与手机 SSH 随时接入。
