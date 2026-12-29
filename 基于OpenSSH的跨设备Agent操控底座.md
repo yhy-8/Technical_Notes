@@ -148,6 +148,7 @@ Match User tunnel
 8. **Windows 中文乱码与路径大小写安全绕过**：
    - `node_exec` 调用 PowerShell 默认输出系统 OEM（GBK），在命令前加 `try { $OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = $OutputEncoding } catch {};` 并设 `PYTHONUTF8=1`；`rg` 子进程必须显式传 `encoding="utf-8"` 且 `--glob` 路径把 `\` 转为 `/`。
    - `deny_paths` / `readonly_paths` 校验必须经 `os.path.normcase` 归一化后再 `os.path.commonpath`，否则 Windows 上换个大小写就能绕过目录策略。
+9. **Linux 用户态 `systemd --user` 单元依赖环导致开机离线**：`myai-sshd.service` 若写 `After=default.target`，会与 `default.target` 形成 ordering cycle，systemd 开机时会删除 `myai-tunnel.service` 的启动任务，导致隧道离线、云端 `node_exec` 报 `Connection closed`；用户态 manager 也不存在 `network-online.target`，不要依赖它。正确写法：`myai-sshd.service` 不写 `After=default.target`，`myai-tunnel.service` 仅写 `After=myai-sshd.service`（rpi5 与 linux-mk8 均踩中）。排查看 `systemctl --user status myai-sshd myai-tunnel` 是否有 ordering cycle，以及 `ss -ltnp | grep 22022` 是否在监听。
 
 ---
 
